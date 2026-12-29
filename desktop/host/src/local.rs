@@ -184,7 +184,7 @@ pub fn check_desktop_user() -> Result<()> {
     use windows::Win32::Security::{
         CheckTokenMembership, CreateWellKnownSid, DuplicateToken, GetTokenInformation,
         IsWellKnownSid, PSID, SECURITY_MAX_SID_SIZE, SecurityIdentification, TOKEN_DUPLICATE,
-        TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WinHighLabelSid,
         WinInteractiveSid, WinLocalSystemSid, WinMediumLabelSid, WinServiceSid,
     };
     use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -197,7 +197,6 @@ pub fn check_desktop_user() -> Result<()> {
         !crate::winsvc::is_agent() && crate::runtime::desktop::user_desktop(),
         "not on the user desktop"
     );
-    // CreateProcess 使用进程令牌。不能用可能正在模拟别人的线程令牌，也不能把查询失败当成未提权。
     unsafe {
         let mut session = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &mut session)?;
@@ -209,18 +208,9 @@ pub fn check_desktop_user() -> Result<()> {
             &mut token,
         )?;
         let token = Owned::new(token);
-        let mut elevation = TOKEN_ELEVATION::default();
         let mut len = 0;
-        GetTokenInformation(
-            *token,
-            TokenElevation,
-            Some((&raw mut elevation).cast()),
-            size_of_val(&elevation) as u32,
-            &mut len,
-        )?;
-        ensure!(elevation.TokenIsElevated == 0, "elevated process");
 
-        // 只允许普通的中完整性令牌，排除高完整性、SYSTEM 和 UIAccess。
+        // 允许交互用户会话的中完整性与高完整性令牌（兼容关闭 UAC / EnableLUA=0），仍排除 SYSTEM 和服务进程。
         #[repr(C)]
         struct Level {
             label: TOKEN_MANDATORY_LABEL,
@@ -235,8 +225,9 @@ pub fn check_desktop_user() -> Result<()> {
             &mut len,
         )?;
         ensure!(
-            IsWellKnownSid(level.label.Label.Sid, WinMediumLabelSid).as_bool(),
-            "not medium integrity"
+            IsWellKnownSid(level.label.Label.Sid, WinMediumLabelSid).as_bool()
+                || IsWellKnownSid(level.label.Label.Sid, WinHighLabelSid).as_bool(),
+            "not medium or high integrity"
         );
 
         // CheckTokenMembership 需要模拟令牌，显式复制进程令牌，而不是传 None。
