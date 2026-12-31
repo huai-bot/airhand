@@ -1,0 +1,113 @@
+name: Build Windows x64 (Custom)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.6.0-rc.1 or 0.6.0)"
+        required: true
+        default: "0.6.0"
+      publish_release:
+        description: "Publish GitHub Release (enables in-app auto-update)"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AIRHAND_SERVER: ${{ vars.AIRHAND_SERVER }}
+  AIRHAND_SERVER_FP: ${{ vars.AIRHAND_SERVER_FP }}
+  AIRHAND_UPDATE_REPO: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ inputs.version }}
+      PUBLISH_RELEASE: ${{ inputs.publish_release }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Validate inputs & relay defaults
+        run: |
+          if [[ ! "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::Version $VERSION must be X.Y.Z or X.Y.Z-rc.N"
+            exit 1
+          fi
+          cargo run --locked -p airhand-link --example check_release_relay
+
+      - name: Install NASM and stock NSIS
+        run: |
+          choco install nasm nsis -y --no-progress
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'C:\Program Files (x86)\NSIS' >> "$GITHUB_PATH"
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      - name: Build and package
+        run: |
+          node packaging/windows/test.mjs
+          cargo build --locked --release --manifest-path desktop/Cargo.toml
+          node packaging/windows/build.mjs
+          mv "dist/Airhand_${VERSION}_x64-setup.exe" "dist/Airhand_${VERSION}_windows-x64-setup.exe"
+          node -e '
+            const fs = require("fs"), crypto = require("crypto");
+            const name = `Airhand_${process.env.VERSION}_windows-x64-setup.exe`;
+            const hash = crypto.createHash("sha256").update(fs.readFileSync("dist/" + name)).digest("hex");
+            fs.writeFileSync("dist/SHA256SUMS.txt", `${hash}  ${name}\n`);
+            console.log(`${hash}  ${name}`);
+          '
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-${{ inputs.version }}
+          path: |
+            dist/Airhand_${{ inputs.version }}_windows-x64-setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${VERSION}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE=true
+            LATEST=false
+          else
+            PRERELEASE=false
+            LATEST=true
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            pre=()
+            [ "$PRERELEASE" = true ] && pre=(--prerelease)
+            gh release create "$TAG" --target "$GITHUB_SHA" --draft \
+              --title "Airhand ${TAG} (Custom Windows x64)" \
+              --notes "Custom Windows x64 build allowing interactive elevated/high-integrity desktop sessions (EnableLUA=0)." \
+              "${pre[@]}"
+          fi
+          gh release upload "$TAG" \
+            "dist/Airhand_${VERSION}_windows-x64-setup.exe" \
+            "dist/SHA256SUMS.txt" --clobber
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --latest="$LATEST"
